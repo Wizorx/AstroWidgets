@@ -1,23 +1,19 @@
 <!doctype html>
-<html lang="en">
+<html lang="pt-BR">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Hydrogen Phasor Arrows</title>
+    <title>Orbitais do Hidrogênio</title>
     <style>
       * { box-sizing: border-box; margin: 0; padding: 0; }
-      body {
-        background: #12121c; color: #ddd; font: 14px/1.45 system-ui, sans-serif;
-        min-height: 100vh; display: flex; flex-direction: column; align-items: center;
-        justify-content: center; padding: 16px; gap: 8px;
-      }
-      #container { border: 1px solid #333; border-radius: 8px; overflow: hidden; width: 1120px; height: 700px; background: #000; }
-      p { color: #888; font-size: 12px; }
+      html, body { width: 100%; height: 100%; overflow: hidden; background: #191919; }
+      /* The scene fills the window; if the window is resized later, the canvas
+         keeps its proportions and is centered (see the resize handler). */
+      #container { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; background: #191919; }
     </style>
   </head>
   <body>
     <div id="container"></div>
-    <p>Drag empty space to orbit and scroll to zoom. Drag the colored indices n, ℓ, m in the formula sideways, or click one to type a value.</p>
 
     <script type="module">
       // Use the three.js bundled inside manim-web: a second copy of three
@@ -36,7 +32,6 @@
         Rectangle,
         Line,
         VGroup,
-        BLACK,
       } from 'https://cdn.jsdelivr.net/npm/manim-web@0.42.0/dist/manim-web.browser.js';
 
       // ---------------------------------------------------------------
@@ -95,10 +90,14 @@
       const toCss = ([r, g, b]) => `rgb(${Math.round(r * 255)},${Math.round(g * 255)},${Math.round(b * 255)})`;
 
       // ---------------------------------------------------------------
-      // The field mobject: solid 3D arrows (wavefunction view) and a cloud of
-      // simulated detections (measurement view): every dot is one place the
-      // electron was found, drawn from |ψ|², so where dots pile up is where
-      // the probability is high.
+      // The field mobject. Three ways to draw the state:
+      //   vectors  — solid 3D arrows (ψ view): length ∝ |ψ|, angle and hue = phase
+      //   cloud    — soft glowing points (ψ view): brightness ∝ |ψ|², hue = phase
+      //              or one uniform color
+      //   dots     — simulated detections (measurement view): every dot is one
+      //              place the electron was found, drawn from |ψ|²
+      // Regions: the xy or xz plane, a spherical shell of radius r₀, or all of R³.
+      // Parts: the full ψ, only the angular part Y_ℓ^m, or only the radial R_nℓ.
       // ---------------------------------------------------------------
 
       const D = 3.2; // display radius, scene units
@@ -111,6 +110,7 @@
       const FILL_TIME = 24;    // seconds (at speed 1) for all detections to arrive
       const FILL_EASE = 2;     // shown ∝ (elapsed / FILL_TIME)^FILL_EASE: speeds up at the end
       const MAX_INSTANCES = MAX_GRID ** 3;
+      const SCALE_QUANTILE = 0.95; // brightness scale: this quantile of |ψ|² over the state's own distribution
 
       /** A solid arrow of length 1 centered on the origin, pointing along +x. */
       function arrowGeometry() {
@@ -153,12 +153,6 @@
           return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
         };
       }
-      /** |ψ|² at (x, y, z) in bohr. |e^{imφ}| = 1, so only R and P matter. */
-      function densityAt({ n, l, m }, x, y, z) {
-        const r = Math.hypot(x, y, z);
-        const a = radial(n, l, r) * legendre(l, Math.abs(m), r > 1e-12 ? z / r : 1);
-        return a * a;
-      }
 
       /** Inverse-CDF sampler for a density f tabulated on [a, b]: u in [0, 1) -> x. */
       function makeSampler(f, a, b, n = 8192) {
@@ -175,10 +169,220 @@
         };
       }
 
+      /**
+       * The function being shown, for a state and a part:
+       *   'full'    ψ = R_nℓ(r) P_ℓ^|m|(cos θ) e^{imφ}
+       *   'angular' Y = P_ℓ^|m|(cos θ) e^{imφ}   (the same value at every r)
+       *   'radial'  R = R_nℓ(r)                  (the same value in every direction)
+       * amp(x, y, z) in bohr -> [Re, Im]; dens = |amp|².
+       * fR / fU: the radial (with r²) and cos θ weights of |amp|² d³r, for exact
+       * sampling. rMax (bohr): how far out it is sampled. Y does not decay, so the
+       * angular part is shown only inside the display ball.
+       */
+      function partOf({ n, l, m }, part) {
+        const am = Math.abs(m);
+        const useR = part !== 'angular', useY = part !== 'radial';
+        const amp = (x, y, z) => {
+          const r = Math.hypot(x, y, z);
+          let a = useR ? radial(n, l, r) : 1;
+          if (!useY) return [a, 0];
+          a *= legendre(l, am, r > 1e-12 ? z / r : 1);
+          const ph = m * Math.atan2(y, x);
+          return [a * Math.cos(ph), a * Math.sin(ph)];
+        };
+        const dens = (x, y, z) => {
+          const r = Math.hypot(x, y, z);
+          const a = (useR ? radial(n, l, r) : 1) * (useY ? legendre(l, am, r > 1e-12 ? z / r : 1) : 1);
+          return a * a;
+        };
+        return {
+          amp, dens,
+          fR: useR ? (r) => (radial(n, l, r) * r) ** 2 : (r) => r * r,
+          fU: useY ? (u) => legendre(l, am, u) ** 2 : () => 1,
+          rMax: useR ? SAMPLE_REACH * extent(n) : extent(n),
+        };
+      }
+
+      /** Exact 3D samples from |amp|²: r and cos θ from 1D inverse CDFs, φ uniform. */
+      function sample3D(P, rand) {
+        const sampleR = makeSampler(P.fR, 0, P.rMax);
+        const sampleU = makeSampler(P.fU, -1, 1);
+        return () => {
+          const r = sampleR(rand()), u = sampleU(rand());
+          const sn = Math.sqrt(Math.max(0, 1 - u * u)), ph = 2 * Math.PI * rand();
+          return [r * sn * Math.cos(ph), r * sn * Math.sin(ph), r * u];
+        };
+      }
+
+      /**
+       * Brightness scale for a state and part: the 95th percentile of |ψ|²
+       * where the electron is actually found (|ψ|² at 20k samples drawn from
+       * |ψ|² itself). One number per state, shared by every region and
+       * display, so colors agree across views. Using a high percentile instead
+       * of the peak keeps sharply peaked states (s states, whose density spikes
+       * at the nucleus) as visible as the others; anything above it saturates.
+       */
+      const scaleCache = new Map();
+      function brightnessScale(state, part) {
+        const key = `${state.n},${state.l},${state.m},${part}`;
+        if (scaleCache.has(key)) return scaleCache.get(key);
+        const P = partOf(state, part);
+        const next = sample3D(P, mulberry32(0xb1a5));
+        const N = 20000, vals = new Float64Array(N);
+        for (let i = 0; i < N; i++) vals[i] = P.dens(...next());
+        vals.sort();
+        const v = vals[Math.floor(SCALE_QUANTILE * (N - 1))] || 1;
+        scaleCache.set(key, v);
+        return v;
+      }
+
+      /**
+       * Radius (bohr) out to which the cloud is drawn: where |ψ|² (at its
+       * brightest angle) falls below 0.2% of the brightness scale, i.e. to
+       * well under 3% brightness, so the falloff is seen to the end. Y alone
+       * does not decay, so it is drawn inside the display ball only. Kept
+       * between the display radius and SAMPLE_REACH times it.
+       */
+      function cloudReach(state, part, scale) {
+        if (part === 'angular') return extent(state.n);
+        let maxP = 1;
+        if (part === 'full') {
+          maxP = 0;
+          for (let i = 0; i <= 2000; i++) maxP = Math.max(maxP, legendre(state.l, Math.abs(state.m), -1 + i / 1000) ** 2);
+        }
+        const rMax = SAMPLE_REACH * extent(state.n), N = 4000;
+        let last = 0;
+        for (let i = 0; i <= N; i++) {
+          const r = (i / N) * rMax;
+          if (radial(state.n, state.l, r) ** 2 * maxP > 0.002 * scale) last = r;
+        }
+        return Math.min(rMax, Math.max(extent(state.n), last * 1.05));
+      }
+
+      /** Radius (bohr) beyond which the radial weight stays below a millionth of its peak. */
+      function radialReach(state, part) {
+        if (part === 'angular') return extent(state.n);
+        const rMax = SAMPLE_REACH * extent(state.n);
+        let peak = 0, last = 0;
+        const N = 4000, vals = new Float64Array(N + 1);
+        for (let i = 0; i <= N; i++) { vals[i] = radial(state.n, state.l, (i / N) * rMax) ** 2; peak = Math.max(peak, vals[i]); }
+        for (let i = 0; i <= N; i++) if (vals[i] > 1e-6 * peak) last = i;
+        return (Math.min(N, last + 1) / N) * rMax;
+      }
+
+      /** n points spread evenly over a sphere of radius R (Fibonacci lattice, z is the polar axis). */
+      function fibonacciSphere(n, R) {
+        const pts = [], golden = Math.PI * (3 - Math.sqrt(5));
+        for (let i = 0; i < n; i++) {
+          const z = 1 - (2 * (i + 0.5)) / n, s = Math.sqrt(Math.max(0, 1 - z * z)), ph = i * golden;
+          pts.push([R * s * Math.cos(ph), R * s * Math.sin(ph), R * z]);
+        }
+        return pts;
+      }
+
+      /** Visit the points of a plane region on a square grid (optionally jittered), inside a disc. */
+      function forPlane(region, res, offset, radius, jitter, rand, visit) {
+        const cell = (2 * radius) / (res - 1);
+        for (let i = 0; i < res; i++)
+          for (let j = 0; j < res; j++) {
+            const u = -radius + (i + (jitter ? rand() - 0.5 : 0)) * cell;
+            const v = -radius + (j + (jitter ? rand() - 0.5 : 0)) * cell;
+            if (u * u + v * v > radius * radius) continue;
+            if (region === 'xy') visit(u, v, offset); else visit(u, offset, v);
+          }
+        return cell;
+      }
+
+      /**
+       * GLSL for the cloud: the wavefunction evaluated exactly at every pixel.
+       * sampleAt(p) -> (|ψ|² / brightness scale, arg ψ) at a scene-space point,
+       * for the full ψ, only Y_ℓ^m, or only R_nℓ (uUseR / uUseY).
+       */
+      const CLOUD_GLSL = /* glsl */ `
+        uniform int uN, uL, uM;
+        uniform float uBohr;    // bohr per scene unit
+        uniform float uScale;   // brightness scale (|ψ|² that maps to full brightness)
+        uniform float uR;       // how far out the cloud is drawn (scene units)
+        uniform float uShift;   // ω t: the phase turns with time
+        uniform float uUniform; // 1: one color instead of phase hue
+        uniform float uCut;     // 1: cut away the x > 0, y < 0 quadrant
+        uniform float uUseR, uUseY;
+        uniform float uGain;
+        const float PI = 3.14159265;
+
+        float laguerre(int k, float a, float x) {
+          if (k == 0) return 1.0;
+          float L0 = 1.0, L1 = 1.0 + a - x;
+          for (int j = 1; j < 6; j++) {
+            if (j >= k) break;
+            float fj = float(j);
+            float L2 = ((2.0 * fj + 1.0 + a - x) * L1 - (fj + a) * L0) / (fj + 1.0);
+            L0 = L1; L1 = L2;
+          }
+          return L1;
+        }
+        float legendre(int l, int m, float x) {
+          float pmm = 1.0;
+          if (m > 0) {
+            float s = sqrt(max(0.0, (1.0 - x) * (1.0 + x)));
+            float f = 1.0;
+            for (int i = 1; i <= 5; i++) { if (i > m) break; pmm *= -f * s; f += 2.0; }
+          }
+          if (l == m) return pmm;
+          float pmmp1 = x * (2.0 * float(m) + 1.0) * pmm;
+          if (l == m + 1) return pmmp1;
+          float pll = 0.0;
+          for (int ll = 2; ll <= 5; ll++) {
+            int L = m + ll;
+            if (L > l) break;
+            pll = ((2.0 * float(L) - 1.0) * x * pmmp1 - float(L + m - 1) * pmm) / float(L - m);
+            pmm = pmmp1; pmmp1 = pll;
+          }
+          return pll;
+        }
+        vec2 sampleAt(vec3 p) {
+          vec3 q = p * uBohr;
+          float r = length(q);
+          float a = 1.0;
+          if (uUseR > 0.5) {
+            float rho = 2.0 * r / float(uN);
+            a *= (uL == 0 ? 1.0 : pow(rho, float(uL))) * exp(-0.5 * rho) * laguerre(uN - uL - 1, float(2 * uL + 1), rho);
+          }
+          float ph = 0.0;
+          if (uUseY > 0.5) {
+            a *= legendre(uL, abs(uM), r > 1e-6 ? q.z / r : 1.0);
+            ph = float(uM) * atan(q.y, q.x);
+          }
+          if (a < 0.0) ph += PI; // a real factor's sign is a phase of π
+          return vec2(a * a / uScale, ph);
+        }
+        vec3 hueOf(float ph) {
+          float h = ph - uShift;
+          return uUniform > 0.5 ? vec3(0.62, 0.78, 1.0) : 0.5 + 0.5 * cos(vec3(h, h - 2.0944, h + 2.0944));
+        }
+        bool inCut(vec3 p) { return uCut > 0.5 && p.x > 0.0 && p.y < 0.0; }
+      `;
+      const CLOUD_VERTEX = /* glsl */ `
+        varying vec3 vWorld;
+        void main() {
+          vec4 w = modelMatrix * vec4(position, 1.0);
+          vWorld = w.xyz;
+          gl_Position = projectionMatrix * viewMatrix * w;
+        }`;
+
       class PsiField extends Mobject3D {
         _ensure() {
           if (this.group) return;
-          // Arrows
+          // Shared by the dot and cloud shaders: the cut-away quadrant on or off.
+          this.cutUniform = { value: 0 };
+          const CUT_GLSL = /* glsl */ `
+                // Cut away: the x > 0, y < 0 quadrant, fixed to the orbital.
+                if (uCut > 0.5 && position.x > 0.0 && position.y < 0.0) {
+                  gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+                  gl_PointSize = 0.0;
+                  return;
+                }`;
+          // Vectors
           this.mesh = new THREE.InstancedMesh(
             arrowGeometry(),
             new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.45, metalness: 0.05 }),
@@ -191,19 +395,13 @@
           // Detections: round opaque dots with a per-dot color.
           this.dotGeometry = new THREE.BufferGeometry();
           this.dotMaterial = new THREE.ShaderMaterial({
-            uniforms: { uSize: { value: 0.03 }, uProj: { value: 1000 }, uCut: { value: 0 } },
+            uniforms: { uSize: { value: 0.03 }, uProj: { value: 1000 }, uCut: this.cutUniform },
             vertexShader: /* glsl */ `
               attribute vec3 aColor;
               uniform float uSize, uProj, uCut;
               varying vec3 vColor;
               void main() {
-                vColor = aColor;
-                // Cut away: the x > 0, y < 0 quadrant, fixed to the orbital.
-                if (uCut > 0.5 && position.x > 0.0 && position.y < 0.0) {
-                  gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
-                  gl_PointSize = 0.0;
-                  return;
-                }
+                vColor = aColor;${CUT_GLSL}
                 vec4 mv = modelViewMatrix * vec4(position, 1.0);
                 gl_Position = projectionMatrix * mv;
                 gl_PointSize = max(1.5, uSize * uProj / -mv.z);
@@ -218,75 +416,175 @@
           });
           this.dots = new THREE.Points(this.dotGeometry, this.dotMaterial);
           this.dots.frustumCulled = false;
-          this.dots.visible = false;
           this.detTotal = 0;
           this.detShown = 0;
+          // Cloud: the wavefunction shaded per pixel. One set of uniforms shared by
+          // three meshes: a disc for the xy / xz slices, a sphere for the shell,
+          // and a ray-marched ball for R³.
+          this.cloudUniforms = {
+            uN: { value: 1 }, uL: { value: 0 }, uM: { value: 0 },
+            uBohr: { value: 1 }, uScale: { value: 1 }, uR: { value: D }, uShift: { value: 0 },
+            uUniform: { value: 0 }, uCut: this.cutUniform, uUseR: { value: 1 }, uUseY: { value: 1 },
+            uGain: { value: 1 },
+          };
+          // Slice: brightness ∝ |ψ|² on the plane (black is zero, so add onto the scene).
+          this.cloudPlane = new THREE.Mesh(new THREE.CircleGeometry(SAMPLE_REACH * D, 200), new THREE.ShaderMaterial({
+            uniforms: this.cloudUniforms, transparent: true, depthWrite: false, side: THREE.DoubleSide,
+            blending: THREE.AdditiveBlending,
+            vertexShader: CLOUD_VERTEX,
+            fragmentShader: CLOUD_GLSL + /* glsl */ `
+              varying vec3 vWorld;
+              void main() {
+                if (dot(vWorld, vWorld) > uR * uR) discard;
+                vec2 s = sampleAt(vWorld);
+                gl_FragColor = vec4(hueOf(s.y) * pow(clamp(s.x, 0.0, 1.0), 0.6), 1.0);
+              }`,
+          }));
+          // Shell: a see-through sphere (glow ∝ |ψ|²); its far side is drawn dimmer.
+          this.cloudShell = new THREE.Mesh(new THREE.SphereGeometry(1, 128, 96), new THREE.ShaderMaterial({
+            uniforms: this.cloudUniforms, side: THREE.DoubleSide,
+            transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+            vertexShader: CLOUD_VERTEX,
+            fragmentShader: CLOUD_GLSL + /* glsl */ `
+              varying vec3 vWorld;
+              void main() {
+                if (inCut(vWorld)) discard;
+                vec2 s = sampleAt(vWorld);
+                // Glow added onto the scene: where |ψ|² is low the sphere is see-through.
+                vec3 c = hueOf(s.y) * pow(clamp(s.x, 0.0, 1.0), 0.6);
+                gl_FragColor = vec4(gl_FrontFacing ? c : 0.55 * c, 1.0); // far side dimmer
+              }`,
+          }));
+          // R³: ray-march the ball, adding glow (hue × |ψ|²) and opacity (∝ |ψ|²)
+          // front to back, so nearer lobes hide the ones behind them.
+          this.cloudVol = new THREE.Mesh(new THREE.SphereGeometry(SAMPLE_REACH * D, 64, 32), new THREE.ShaderMaterial({
+            uniforms: this.cloudUniforms, transparent: true, depthWrite: false, side: THREE.BackSide,
+            premultipliedAlpha: true,
+            vertexShader: CLOUD_VERTEX,
+            fragmentShader: CLOUD_GLSL + /* glsl */ `
+              varying vec3 vWorld;
+              float hash(vec2 p) { return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453); }
+              void main() {
+                vec3 ro = cameraPosition, rd = normalize(vWorld - ro);
+                float b = dot(ro, rd), c = dot(ro, ro) - uR * uR, h = b * b - c;
+                if (h < 0.0) discard;
+                h = sqrt(h);
+                float t0 = max(-b - h, 0.0), t1 = -b + h;
+                const int STEPS = 200;
+                float dt = (t1 - t0) / float(STEPS);
+                float t = t0 + dt * hash(gl_FragCoord.xy); // jitter hides banding
+                vec3 col = vec3(0.0);
+                float A = 0.0;
+                for (int i = 0; i < STEPS; i++) {
+                  vec3 p = ro + rd * t;
+                  t += dt;
+                  if (inCut(p)) continue;
+                  vec2 s = sampleAt(p);
+                  float d = min(s.x, 3.0);
+                  float a = 1.0 - exp(-d * uGain * dt);
+                  col += (1.0 - A) * a * hueOf(s.y) * (0.35 + 0.65 * min(d, 1.0));
+                  A += (1.0 - A) * a;
+                  if (A > 0.985) break;
+                }
+                gl_FragColor = vec4(col, A); // premultiplied
+              }`,
+          }));
+          for (const m of [this.cloudPlane, this.cloudShell, this.cloudVol]) m.frustumCulled = false;
+          this.cloud = new THREE.Group();
+          this.cloud.add(this.cloudPlane, this.cloudShell, this.cloudVol);
+          this.mesh.visible = this.dots.visible = this.cloud.visible = false;
           // Lighting for the solid arrows.
           const key = new THREE.DirectionalLight(0xffffff, 1.6);
           key.position.set(4, -6, 8);
           this.group = new THREE.Group();
-          this.group.add(this.mesh, this.dots, new THREE.HemisphereLight(0xffffff, 0x303040, 1.4), key);
+          this.group.add(this.mesh, this.dots, this.cloud, new THREE.HemisphereLight(0xffffff, 0x303040, 1.4), key);
         }
         _createThreeObject() { this._ensure(); return this.group; }
-        setProjection(px) { this._ensure(); this.dotMaterial.uniforms.uProj.value = px; }
-        setCutaway(on) { this._ensure(); this.dotMaterial.uniforms.uCut.value = on ? 1 : 0; }
-
-        /** Iterate grid points in the region, clipped to the display ball. */
-        static _forRegion(region, res, offset, visit) {
-          const cell = (2 * D) / (res - 1);
-          const c = (i) => -D + i * cell;
-          for (let i = 0; i < res; i++)
-            for (let j = 0; j < res; j++) {
-              if (region === 'xy') visit(c(i), c(j), offset);
-              else if (region === 'xz') visit(c(i), offset, c(j));
-              else for (let k = 0; k < res; k++) visit(c(i), c(j), c(k));
-            }
-          return cell;
-        }
-
-        /**
-         * Peak of |ψ|² over the whole display ball, for one shared scale in
-         * every view (xy, xz, R³, arrows and density alike). |ψ|² factors
-         * into R(r)² · P(cos θ)², and the ball covers every θ, so the peak is
-         * max R² times max P², each found on a fine 1D scan.
-         */
-        static peakDensity({ n, l, m }) {
-          let maxR = 0, maxP = 0;
-          const rMax = extent(n);
-          for (let i = 0; i <= 4000; i++) maxR = Math.max(maxR, radial(n, l, (i / 4000) * rMax) ** 2);
-          for (let i = 0; i <= 4000; i++) maxP = Math.max(maxP, legendre(l, Math.abs(m), -1 + (2 * i) / 4000) ** 2);
-          return maxR * maxP || 1;
-        }
-
-        /** Arrows: ψ on a regular grid with `grid` points per side. */
-        setArrows(state, region, grid, offset) {
+        setProjection(px) {
           this._ensure();
-          const s = D / extent(state.n);
-          const max = Math.sqrt(PsiField.peakDensity(state));
+          this.dotMaterial.uniforms.uProj.value = px;
+        }
+        setCutaway(on) { this._ensure(); this.cutUniform.value = on ? 1 : 0; }
+
+        /** Which of the three is drawn: 'vectors' | 'cloud' | 'dots'. */
+        setKind(kind, uniformColor) {
+          this._ensure();
+          this.mesh.visible = kind === 'vectors';
+          this.cloud.visible = kind === 'cloud';
+          this.dots.visible = kind === 'dots';
+          this.cloudUniforms.uUniform.value = uniformColor ? 1 : 0;
+        }
+
+        /** Vectors: ψ on a regular grid (planes, R³) or an even spread (shell), N per side. */
+        setArrows(state, part, region, grid, offset, shellR) {
+          this._ensure();
+          const s = D / extent(state.n); // scene units per bohr
+          const P = partOf(state, part);
+          const max = Math.sqrt(brightnessScale(state, part));
           this.samples = [];
-          this.cell = PsiField._forRegion(region, grid, offset, (x, y, z) => {
-            if (x * x + y * y + z * z > D * D) return;
-            const [re, im] = psi(state, x / s, y / s, z / s);
+          const add = (x, y, z) => {
+            const [re, im] = P.amp(x / s, y / s, z / s);
             this.samples.push({ pos: new THREE.Vector3(x, y, z), mag: Math.hypot(re, im) / max, arg: Math.atan2(im, re) });
-          });
+          };
+          if (region === 'shell') {
+            const count = Math.max(12, Math.round(grid * grid * 0.9));
+            for (const p of fibonacciSphere(count, shellR)) add(...p);
+            this.cell = Math.sqrt((4 * Math.PI * shellR * shellR) / count);
+          } else if (region === 'volume') {
+            const cell = (2 * D) / (grid - 1);
+            for (let i = 0; i < grid; i++)
+              for (let j = 0; j < grid; j++)
+                for (let k = 0; k < grid; k++) {
+                  const x = -D + i * cell, y = -D + j * cell, z = -D + k * cell;
+                  if (x * x + y * y + z * z <= D * D) add(x, y, z);
+                }
+            this.cell = cell;
+          } else {
+            this.cell = forPlane(region, grid, offset, Math.sqrt(Math.max(0, D * D - offset * offset)), false, null, add);
+          }
           this.mesh.count = this.samples.length;
         }
 
         /**
-         * Measurement view: simulate `count` independent detections.
-         * R³: exact sampling. |ψ|² d³r = R(r)² r² dr · P(cos θ)² d(cos θ) · dφ, so
-         * r and cos θ come from 1D inverse CDFs and φ is uniform.
-         * Plane: detections on the plane itself, drawn from |ψ|² restricted to
-         * that plane: a 2D inverse CDF over a fine grid of cells, then a uniform
-         * spot inside the chosen cell. Its cost does not depend on the state.
+         * Cloud: point the per-pixel shaders at this state, part and region.
+         * Brightness ∝ |ψ|² (probability density) on the state's brightness
+         * scale; hue = arg ψ, turning with time, or one uniform color.
+         */
+        setCloud(state, part, region, offset, shellR) {
+          this._ensure();
+          const u = this.cloudUniforms;
+          u.uN.value = state.n; u.uL.value = state.l; u.uM.value = state.m;
+          u.uBohr.value = extent(state.n) / D;
+          u.uScale.value = brightnessScale(state, part);
+          u.uUseR.value = part === 'angular' ? 0 : 1;
+          u.uUseY.value = part === 'radial' ? 0 : 1;
+          u.uGain.value = 2.2; // opacity per unit length at full brightness (R³)
+          this.cloudPlane.visible = region === 'xy' || region === 'xz';
+          this.cloudShell.visible = region === 'shell';
+          this.cloudVol.visible = region === 'volume';
+          // Lay the disc in its plane; size the shell.
+          this.cloudPlane.rotation.set(region === 'xz' ? Math.PI / 2 : 0, 0, 0);
+          this.cloudPlane.position.set(0, region === 'xz' ? offset : 0, region === 'xy' ? offset : 0);
+          this.cloudShell.scale.setScalar(Math.max(1e-3, shellR));
+          // Draw out to where the state has faded to (nearly) nothing, so the
+          // radial falloff is visible instead of being cut off at a sphere.
+          u.uR.value = cloudReach(state, part, u.uScale.value) * (D / extent(state.n));
+        }
+
+        /**
+         * Measurement view: simulate `count` independent detections from |ψ|².
+         * R³: exact sampling (r and cos θ from 1D inverse CDFs, φ uniform).
+         * Shell: on the sphere r = r₀, cos θ from its inverse CDF, φ uniform.
+         * Plane: |ψ|² restricted to the plane, a 2D inverse CDF over a fine grid
+         * of cells, then a uniform spot inside the chosen cell.
          * The random stream is seeded, so the same state always gives the same
          * detections (no flicker on redraws), and a smaller set is exactly the
          * first part of a larger one (a drag preview grows into the full set).
-         * Dots are colored by |ψ|² at their spot on the shared scale.
+         * Dots are colored by |ψ|² at their spot, on the state's brightness scale.
          */
-        setDetections(state, region, offset, count, reveal) {
+        setDetections(state, part, region, offset, shellR, count, reveal) {
           this._ensure();
-          const key = `${state.n},${state.l},${state.m},${region},${region === 'volume' ? 0 : offset},${count}`;
+          const key = `${state.n},${state.l},${state.m},${part},${region},${offset},${shellR},${count}`;
           if (key === this.detKey) {
             // Nothing changed: keep the same detections; just restart the
             // arrival when asked to.
@@ -295,28 +593,32 @@
           }
           this.detKey = key;
           const s = D / extent(state.n); // scene units per bohr
-          const peak = PsiField.peakDensity(state);
-          const am = Math.abs(state.m);
+          const P = partOf(state, part);
+          const scale = brightnessScale(state, part);
           const rand = mulberry32(0x5eed);
-          const dens = (x, y, z) => densityAt(state, x / s, y / s, z / s);
+          const dens = (x, y, z) => P.dens(x / s, y / s, z / s);
           const pos = new Float32Array(count * 3), col = new Float32Array(count * 3);
           const put = (i, x, y, z) => {
-            const rgb = detectionRGB(Math.min(1, dens(x, y, z) / peak));
+            const rgb = detectionRGB(Math.min(1, dens(x, y, z) / scale));
             pos[i * 3] = x; pos[i * 3 + 1] = y; pos[i * 3 + 2] = z;
             col[i * 3] = rgb[0]; col[i * 3 + 1] = rgb[1]; col[i * 3 + 2] = rgb[2];
           };
           if (region === 'volume') {
-            const sampleR = makeSampler((r) => (radial(state.n, state.l, r) * r) ** 2, 0, SAMPLE_REACH * extent(state.n));
-            const sampleU = makeSampler((u) => legendre(state.l, am, u) ** 2, -1, 1);
+            const next = sample3D(P, rand);
             for (let i = 0; i < count; i++) {
-              const r = sampleR(rand()) * s, u = sampleU(rand());
-              const sn = Math.sqrt(Math.max(0, 1 - u * u)), ph = 2 * Math.PI * rand();
-              put(i, r * sn * Math.cos(ph), r * sn * Math.sin(ph), r * u);
+              const [x, y, z] = next();
+              put(i, x * s, y * s, z * s);
+            }
+          } else if (region === 'shell') {
+            const sampleU = makeSampler(P.fU, -1, 1);
+            for (let i = 0; i < count; i++) {
+              const u = sampleU(rand()), sn = Math.sqrt(Math.max(0, 1 - u * u)), ph = 2 * Math.PI * rand();
+              put(i, shellR * sn * Math.cos(ph), shellR * sn * Math.sin(ph), shellR * u);
             }
           } else {
             // Only as far out as |ψ|² is not negligible, to spend the grid's
             // resolution where the detections are.
-            const reach = Math.min(SAMPLE_REACH * D, PsiField.radialReach(state) * s);
+            const reach = Math.min(SAMPLE_REACH * D, radialReach(state, part) * s);
             const rp = Math.sqrt(Math.max(0, reach * reach - offset * offset));
             const at = (u, v) => (region === 'xy' ? [u, v, offset] : [u, offset, v]);
             const G = 256, cell = (2 * rp) / G;
@@ -355,17 +657,6 @@
           this.dotGeometry.setDrawRange(0, Math.floor(this.detShown));
         }
 
-        /** Radius (bohr) beyond which R(r)² stays below a millionth of its peak. */
-        static radialReach({ n, l }) {
-          const rMax = SAMPLE_REACH * extent(n);
-          let peak = 0, last = 0;
-          const N = 4000;
-          const vals = new Float64Array(N + 1);
-          for (let i = 0; i <= N; i++) { vals[i] = radial(n, l, (i / N) * rMax) ** 2; peak = Math.max(peak, vals[i]); }
-          for (let i = 0; i <= N; i++) if (vals[i] > 1e-6 * peak) last = i;
-          return (Math.min(N, last + 1) / N) * rMax;
-        }
-
         /** Reveal detections over time: the cloud fills in about 24/speed seconds. */
         advanceDetections(dt, speed) {
           if (!this.dots.visible || this.detShown >= this.detTotal) return;
@@ -376,14 +667,9 @@
           this.dotGeometry.setDrawRange(0, Math.floor(this.detShown));
         }
 
-        setMode(measurement) {
-          this._ensure();
-          this.mesh.visible = !measurement;
-          this.dots.visible = measurement;
-        }
-
-        /** Arrows for time t: length ∝ |ψ|, angle and hue = arg(ψ e^{-iωt}). */
+        /** Time t: arrows turn (length ∝ |ψ|, angle and hue = arg(ψ e^{-iωt})); cloud hues turn. */
         update(t) {
+          this.cloudUniforms.uShift.value = t;
           if (!this.mesh.visible) return;
           const m = new THREE.Matrix4(), q = new THREE.Quaternion();
           const sc = new THREE.Vector3(), col = new THREE.Color();
@@ -391,7 +677,8 @@
           for (let i = 0; i < this.samples.length; i++) {
             const p = this.samples[i];
             const angle = p.arg - t;
-            const len = p.mag < 0.01 ? 0 : this.cell * 0.95 * p.mag;
+            const mag = Math.min(1, p.mag); // saturates above the brightness scale
+            const len = mag < 0.01 ? 0 : this.cell * 0.95 * mag;
             q.setFromAxisAngle(zAxis, angle); // complex plane parallel to xy
             sc.setScalar(len);
             m.compose(p.pos, q, sc);
@@ -410,16 +697,32 @@
 
       const FOV = 30;
       const container = document.getElementById('container');
+      const BACKGROUND = '#191919';
       const scene = new ThreeDScene(container, {
-        width: 1120,
-        height: 700,
-        backgroundColor: BLACK,
+        width: window.innerWidth,
+        height: window.innerHeight,
+        // The fixed-in-frame HUD (formula, labels, controls) is drawn with its own
+        // camera, sized from frameWidth × frameHeight (14 × 8 by default). Match
+        // the window's aspect so the HUD is not stretched on other screen shapes.
+        frameHeight: 8,
+        frameWidth: (8 * window.innerWidth) / window.innerHeight,
+        backgroundColor: BACKGROUND,
         phi: 65 * (Math.PI / 180),
         theta: -40 * (Math.PI / 180),
         distance: 17,
         fov: FOV,
         orbitControlsUp: 'z',
       });
+      {
+        const canvas0 = scene.getCanvas(), w0 = window.innerWidth, h0 = window.innerHeight;
+        const fit = () => {
+          const k = Math.min(window.innerWidth / w0, window.innerHeight / h0);
+          canvas0.style.width = `${w0 * k}px`;
+          canvas0.style.height = `${h0 * k}px`;
+        };
+        window.addEventListener('resize', fit);
+        fit();
+      }
       const field = new PsiField();
       field.setProjection(scene.getCanvas().height / (2 * Math.tan(((FOV / 2) * Math.PI) / 180)));
       // Faint axes: orientation reference without competing with the field.
@@ -458,17 +761,22 @@
 
       const app = {
         n: 1, l: 0, m: 0, region: 'volume', // start on the 1s ground state, in R³
-        offset: 0, grid: 31, // arrows per side, shared by xy, xz and R³
+        offset: 0,      // xy / xz plane position, as a fraction of the display radius
+        shellR: 0.5,    // shell radius r₀, as a fraction of the display radius
+        grid: 31,       // arrows per side, shared by every region
         speed: 3, playing: true, measurement: false, t: 0,
-        cutaway: true, // R³ measurement: hide the x > 0, y < 0 quadrant of detections
+        display: 'uniform', // ψ view: 'vectors' | 'phase' (cloud, phase color) | 'uniform' (cloud, one color)
+        part: 'full',       // 'full' | 'angular' (Y only) | 'radial' (R only)
+        cutaway: true,      // clouds in R³ / on the shell: hide the x > 0, y < 0 quadrant
       };
+      const kindNow = () => (app.measurement ? 'dots' : app.display === 'vectors' ? 'vectors' : 'cloud');
 
       // ---------------------------------------------------------------
       // Pointer routing for the HUD controls. Their hit boxes are tested in
       // fixed-in-frame coordinates, ahead of the orbit controls.
       // ---------------------------------------------------------------
 
-      const hits = []; // { box(), down(x), drag?(x), hover?(on), active() }
+      const hits = []; // { box(), down(x), drag?(x), hover?(on), active(), menu? }
       const boxOf = (m, pad = 0.12) => {
         const c = m.getCenter(), b = m.getBoundingBox();
         return { x0: c[0] - b.width / 2 - pad, x1: c[0] + b.width / 2 + pad, y0: c[1] - b.height / 2 - pad, y1: c[1] + b.height / 2 + pad };
@@ -480,16 +788,19 @@
         return [((e.clientX - r.left) / r.width - 0.5) * width, (0.5 - (e.clientY - r.top) / r.height) * height];
       }
       function hitAt(x, y) {
-        return hits.find((h) => {
+        // Menu items first: an open dropdown sits on top of everything else.
+        const inBox = (h) => {
           if (!h.active()) return false;
           const b = h.box();
           return x >= b.x0 && x <= b.x1 && y >= b.y0 && y <= b.y1;
-        });
+        };
+        return hits.find((h) => h.menu && inBox(h)) || hits.find((h) => !h.menu && inBox(h));
       }
       let dragging = null, hovered = null;
       canvas.addEventListener('pointerdown', (e) => {
         const [x, y] = toFrame(e);
         const h = hitAt(x, y);
+        if (dropdown.isOpen() && !h?.menu) dropdown.close(); // click elsewhere closes it
         if (!h) return;
         e.preventDefault();
         e.stopImmediatePropagation(); // keep the orbit controls out of it
@@ -513,6 +824,9 @@
         if (app.fullPending) resample();
       });
 
+      /** HUD mobjects drawn above others (menu text over its panel, slider handles over tracks). */
+      const raised = [];
+
       // ---------------------------------------------------------------
       // Formula: n, ℓ, m are draggable indices inside ψ itself.
       // ---------------------------------------------------------------
@@ -525,25 +839,25 @@
         anchor: 'left',
         color: LIT,
         parameters: {
-          n: idx(app.n, 1, 4, '#FFC857', 'n'),
-          l: idx(app.l, 0, 3, '#7FD1AE', 'l'),
-          m: idx(app.m, -3, 3, '#E58BD3', 'm'),
+          n: idx(app.n, 1, 6, '#FFC857', 'n'),
+          l: idx(app.l, 0, 5, '#7FD1AE', 'l'),
+          m: idx(app.m, -5, 5, '#E58BD3', 'm'),
         },
       });
       pin(formula);
 
       // \mathrm matters: an italic "2p_{+1}" comes back from the renderer with
       // a NaN bounding box, which poisons its position.
-      const orbitalLatex = ({ n, l, m }) => String.raw`\mathrm{${n}${'spdf'[l]}}_{${m > 0 ? '+' : ''}${m}}`;
+      const orbitalLatex = ({ n, l, m }) => String.raw`\mathrm{${n}${'spdfgh'[l]}}_{${m > 0 ? '+' : ''}${m}}`;
       const orbital = tex(orbitalLatex(app), 24, DIM, 'left');
 
       // n, ℓ, m on their own as well, as bigger handles out of the formula.
       // Each shows just its symbol, and its number only while dragged.
       // All four tangles share one state and stay in sync.
       const singles = [
-        ['n', 'n', idx(app.n, 1, 4, '#FFC857', 'n')],
-        ['l', String.raw`\ell`, idx(app.l, 0, 3, '#7FD1AE', 'l')],
-        ['m', String.raw`m_\ell`, idx(app.m, -3, 3, '#E58BD3', 'm')],
+        ['n', 'n', idx(app.n, 1, 6, '#FFC857', 'n')],
+        ['l', String.raw`\ell`, idx(app.l, 0, 5, '#7FD1AE', 'l')],
+        ['m', String.raw`m_\ell`, idx(app.m, -5, 5, '#E58BD3', 'm')],
       ].map(([key, sym, param]) => {
         const t = new TangleTex({
           latex: String.raw`\tangle{${key}}`,
@@ -556,10 +870,56 @@
       const tangles = [formula, ...singles];
 
       // ---------------------------------------------------------------
-      // Top right: view toggle (ψ ↔ Measurement) and a bare play/pause icon.
+      // Left: part checkboxes. Each includes a factor of ψ = R_nℓ · Y_ℓ^m:
+      // both checked is the whole function, one checked is that factor alone.
+      // The last checked box cannot be unchecked.
       // ---------------------------------------------------------------
 
-      const ICON = [RIGHT - 0.15, TOP, 0];
+      const GOLD = '#FFC857';
+      const partFrom = (useY, useR) => (useY && useR ? 'full' : useY ? 'angular' : 'radial');
+      function makeCheckbox(y, latex, factor) {
+        const x = RIGHT - 0.1; // right side: the label sits to the left of its box
+        const box = new Rectangle({ width: 0.2, height: 0.2, color: DIM, strokeWidth: 1.5 });
+        box.moveTo([x, y, 0]);
+        const mark = new Rectangle({ width: 0.11, height: 0.11, color: GOLD, fillOpacity: 1, strokeWidth: 0 });
+        mark.moveTo([x, y, 0]);
+        const label = tex(latex, 20, DIM, 'right');
+        place(label, [x - 0.22, y, 0], [1, 0, 0]);
+        pin(box);
+        let markShown = false;
+        // Is this factor included? 'Y' is in 'full' and 'angular'; 'R' in 'full' and 'radial'.
+        const on = () => app.part === 'full' || app.part === (factor === 'Y' ? 'angular' : 'radial');
+        const paint = () => {
+          if (on() !== markShown) { markShown = on(); if (markShown) pin(mark); else scene.remove(mark); }
+          label.setColor(on() ? LIT : DIM);
+          box.setColor(on() ? GOLD : DIM);
+        };
+        hits.push({
+          box: () => ({ ...boxOf(label, 0.08), x1: x + 0.16 }),
+          down: () => {
+            let useY = app.part !== 'radial', useR = app.part !== 'angular';
+            if (factor === 'Y') useY = !useY; else useR = !useR;
+            if (!useY && !useR) return; // keep at least one factor
+            app.part = partFrom(useY, useR);
+            checks.forEach((c) => c.paint());
+            resample();
+          },
+          hover: (h) => label.setColor(h ? HOVER : on() ? LIT : DIM),
+          active: () => true,
+        });
+        return { paint };
+      }
+      const checks = [
+        makeCheckbox(TOP - 0.62, String.raw`Y_\ell^{m_\ell}(\theta,\varphi)`, 'Y'),
+        makeCheckbox(TOP - 1.07, String.raw`R_{n\ell}(r)`, 'R'),
+      ];
+
+      // ---------------------------------------------------------------
+      // Top right: view toggle (ψ ↔ Measurement), a bare play/pause icon,
+      // and the display dropdown (ψ view only).
+      // ---------------------------------------------------------------
+
+      const ICON = [LEFT + 0.15, BOTTOM + 1.85, 0]; // above the region tabs
       const playIcon = new Polygon({
         vertices: [[ICON[0] - 0.11, ICON[1] + 0.15, 0], [ICON[0] - 0.11, ICON[1] - 0.15, 0], [ICON[0] + 0.15, ICON[1], 0]],
         color: LIT, fillOpacity: 1, strokeWidth: 0,
@@ -584,31 +944,86 @@
         active: () => true,
       });
 
-      const VIEW_LATEX = { false: String.raw`\psi(\vec r,t)`, true: String.raw`\text{Measurement}` };
+      // The toggle names what a click does: measure, or go back to the wave function.
+      const VIEW_LATEX = { false: String.raw`\text{Medir}`, true: String.raw`\text{Ver função de onda}` };
       const viewLabel = tex(VIEW_LATEX.false, 34, LIT, 'right');
-      const viewAt = [ICON[0] - 0.55, TOP, 0];
+      const viewAt = [RIGHT, TOP, 0];
       hits.push({
         box: () => boxOf(viewLabel),
         down: () => {
           app.measurement = !app.measurement;
           viewLabel.setLatex(VIEW_LATEX[app.measurement]);
-          field.setMode(app.measurement);
-          wheel.setShown(!app.measurement);
-          gridCtl.setShown(!app.measurement); // arrows only
-          cutToggle.refresh();
+          refreshUI();
           resample({ reveal: app.measurement }); // detections spawn only on entering
         },
-        hover: (on) => viewLabel.setColor(on ? '#FFC857' : LIT),
+        hover: (on) => viewLabel.setColor(on ? GOLD : LIT),
         active: () => true,
       });
 
+      const DISPLAYS = [
+        { key: 'vectors', name: 'Vetores' },
+        { key: 'phase', name: 'Nuvem, cor como fase' },
+        { key: 'uniform', name: 'Nuvem, cor uniforme' },
+      ];
+      const dropdown = (() => {
+        const ax = viewAt[0], ay = TOP - 1.6, ROW = 0.42;
+        const headerLatex = () =>
+          String.raw`\text{${DISPLAYS.find((d) => d.key === app.display).name}}\ \blacktriangledown`;
+        const header = tex(headerLatex(), 22, DIM, 'right');
+        place(header, [ax, ay, 0], [1, 0, 0]);
+        const panelW = 3.0, panelH = ROW * DISPLAYS.length + 0.16;
+        const panel = new Rectangle({ width: panelW, height: panelH, color: '#3c3c52', strokeWidth: 1.5 });
+        panel.setFill('#12121b', 0.97);
+        panel.moveTo([ax + 0.12 - panelW / 2, ay - 0.3 - panelH / 2, 0]);
+        const options = DISPLAYS.map((d, i) => {
+          const t = new MathTex({ latex: String.raw`\text{${d.name}}`, fontSize: 22, color: DIM, anchor: 'right' });
+          const y = ay - 0.3 - 0.08 - ROW * (i + 0.5);
+          t.waitForRender().then(() => t.moveTo([ax - 0.05, y, 0], [1, 0, 0]));
+          raised.push(t);
+          hits.push({
+            menu: true,
+            box: () => ({ x0: ax + 0.12 - panelW, x1: ax + 0.12, y0: y - ROW / 2, y1: y + ROW / 2 }),
+            down: () => { close(); if (app.display !== d.key) { app.display = d.key; header.setLatex(headerLatex()); refreshUI(); resample(); } },
+            hover: (h) => t.setColor(h ? HOVER : app.display === d.key ? GOLD : DIM),
+            active: () => open,
+          });
+          return t;
+        });
+        let open = false, shown = true;
+        function close() {
+          if (!open) return;
+          open = false;
+          scene.remove(panel, ...options);
+        }
+        hits.push({
+          menu: true,
+          box: () => boxOf(header, 0.1),
+          down: () => {
+            if (open) { close(); return; }
+            open = true;
+            options.forEach((t, i) => t.setColor(DISPLAYS[i].key === app.display ? GOLD : DIM));
+            pin(panel, ...options);
+          },
+          hover: (h) => header.setColor(h ? HOVER : DIM),
+          active: () => shown,
+        });
+        return {
+          isOpen: () => open,
+          close,
+          setShown(v) {
+            if (v === shown) return;
+            shown = v;
+            if (!v) close();
+            if (v) pin(header); else scene.remove(header);
+          },
+        };
+      })();
+
       // ---------------------------------------------------------------
-      // Bottom left: region switch and sliders (LaTeX labels).
+      // Bottom left: region switch, sliders (LaTeX labels), cut-away toggle.
       // ---------------------------------------------------------------
 
-      const SLIDER_X0 = LEFT + 1.45, SLIDER_LEN = 1.7;
-      /** Slider handles, drawn over their tracks every frame. */
-      const handles = [];
+      const SLIDER_X0 = LEFT + 1.9, SLIDER_LEN = 1.7; // room for "velocidade = 3.00"
       function makeSlider({ y, labelFor, min, max, step, value, onChange }) {
         const label = tex(labelFor(value), 20, DIM, 'left');
         const slider = new Slider(scene, {
@@ -619,7 +1034,7 @@
         });
         slider.getDraggable().disable(); // handled by the router above
         slider.getTrack().setStrokeWidth(1.5);
-        handles.push(slider.getHandle());
+        raised.push(slider.getHandle());
         pin(slider);
         place(label, [LEFT, y, 0], [-1, 0, 0]);
         let shown = true;
@@ -627,7 +1042,7 @@
         hits.push({
           box: () => ({ x0: SLIDER_X0 - 0.12, x1: SLIDER_X0 + SLIDER_LEN + 0.12, y0: y - 0.15, y1: y + 0.15 }),
           down: set, drag: set,
-          hover: (on) => slider.getHandle().setColor(on ? '#FFC857' : LIT),
+          hover: (on) => slider.getHandle().setColor(on ? GOLD : LIT),
           active: () => shown,
         });
         return {
@@ -643,19 +1058,26 @@
       }
 
       const fmt = (v, d) => (v < 0 ? '-' : '') + Math.abs(v).toFixed(d);
+      // Same row: the plane position (xy, xz) or the shell radius (shell).
       const offsetCtl = makeSlider({
-        y: BOTTOM + 0.84, min: -0.9, max: 0.9, step: 0.05, value: 0,
+        y: BOTTOM + 0.84, min: -0.9, max: 0.9, step: 0.05, value: app.offset,
         labelFor: (v) => String.raw`${app.region === 'xz' ? 'y' : 'z'}_0=${fmt(v * D, 2)}`,
         onChange: (v) => { if (v !== app.offset) { app.offset = v; scheduleResample({ preview: !!dragging }); } },
       });
+      // In scene units, so the shown value moves in steps of 0.05.
+      const shellCtl = makeSlider({
+        y: BOTTOM + 0.84, min: 0.15, max: D, step: 0.05, value: app.shellR * D,
+        labelFor: (v) => String.raw`r_0=${fmt(v, 2)}`,
+        onChange: (v) => { if (v / D !== app.shellR) { app.shellR = v / D; scheduleResample({ preview: !!dragging }); } },
+      });
+      // Same row: arrow density N (vectors) or the cut-away toggle (clouds in R³ / shell).
       const gridCtl = makeSlider({
         y: BOTTOM + 0.42, min: 5, max: MAX_GRID, step: 2, value: app.grid,
         labelFor: (v) => String.raw`N=${v}`,
         onChange: (v) => { if (v !== app.grid) { app.grid = v; resample(); } },
       });
-      // Cut-away toggle (R³ measurement view), on the same row as N.
       const cutToggle = (() => {
-        const label = tex(String.raw`\text{cut away}`, 20, LIT, 'left');
+        const label = tex(String.raw`\text{Corte}`, 20, LIT, 'left');
         place(label, [LEFT, BOTTOM + 0.42, 0], [-1, 0, 0]);
         let shown = true;
         const paint = () => label.setColor(app.cutaway ? LIT : DIM);
@@ -666,8 +1088,8 @@
           active: () => shown,
         });
         return {
-          refresh() {
-            const v = app.measurement && app.region === 'volume';
+          isShown: () => shown,
+          setShown(v) {
             if (v !== shown) {
               shown = v;
               if (v) pin(label); else scene.remove(label);
@@ -676,26 +1098,25 @@
           },
         };
       })();
-      const applyCutaway = () => field.setCutaway(app.cutaway && app.region === 'volume');
-      cutToggle.refresh(); // hidden until the R³ measurement view
-      makeSlider({
+      const applyCutaway = () => field.setCutaway(app.cutaway && cutToggle.isShown());
+      const speedCtl = makeSlider({
         y: BOTTOM, min: 1, max: 5, step: 0.05, value: app.speed,
-        labelFor: (v) => String.raw`\text{speed}=${v.toFixed(2)}`,
+        labelFor: (v) => String.raw`\text{Velocidade}=${v.toFixed(2)}`,
         onChange: (v) => { app.speed = v; },
       });
 
-      // Region: three plain labels; the active one is lit and underlined.
+      // Region: plain labels; the active one is lit and underlined.
       const REGIONS = [
         { key: 'xy', latex: String.raw`xy` },
         { key: 'xz', latex: String.raw`xz` },
-        { key: 'volume', latex: String.raw`\mathbb{R}^3` },
+        { key: 'shell', latex: String.raw`\text{Esfera}` },
+        { key: 'volume', latex: String.raw`\text{Volume}` },
       ];
       const REGION_Y = BOTTOM + 1.3;
-      const underline = new Line({ start: [0, 0, 0], end: [0.4, 0, 0], color: '#FFC857', strokeWidth: 1.5 });
+      const underline = new Line({ start: [0, 0, 0], end: [0.4, 0, 0], color: GOLD, strokeWidth: 1.5 });
       pin(underline);
       const regionLabels = REGIONS.map((r, i) => {
         const t = tex(r.latex, 22, DIM);
-        place(t, [LEFT + 0.18 + i * 0.55, REGION_Y, 0]);
         hits.push({
           box: () => boxOf(t, 0.1),
           down: () => setRegion(r.key),
@@ -704,8 +1125,17 @@
         });
         return t;
       });
+      // Side by side, left-aligned, spaced by their rendered widths.
+      const regionsPlaced = Promise.all(regionLabels.map((t) => t.waitForRender())).then(() => {
+        let x = LEFT;
+        for (const t of regionLabels) {
+          const w = t.getBoundingBox().width;
+          t.moveTo([x + w / 2, REGION_Y, 0]);
+          x += w + 0.32;
+        }
+      });
       async function paintRegions() {
-        await Promise.all(regionLabels.map((t) => t.waitForRender()));
+        await regionsPlaced;
         REGIONS.forEach((r, i) => regionLabels[i].setColor(r.key === app.region ? LIT : DIM));
         const active = regionLabels[REGIONS.findIndex((r) => r.key === app.region)];
         const c = active.getCenter(), w = active.getBoundingBox().width;
@@ -714,15 +1144,14 @@
       function setRegion(key) {
         if (key === app.region) return;
         app.region = key; // the arrow density N is shared by every region
-        offsetCtl.setShown(key !== 'volume');
         offsetCtl.relabel();
-        cutToggle.refresh();
         paintRegions();
+        refreshUI();
         resample();
       }
 
       // ---------------------------------------------------------------
-      // Bottom right: phase wheel key (wavefunction view only).
+      // Bottom right: phase wheel key (whenever hue shows phase).
       // ---------------------------------------------------------------
 
       const wheel = (() => {
@@ -755,17 +1184,23 @@
         };
       })();
 
+      /** Show the controls that apply to the current view, display and region. */
+      function refreshUI() {
+        const kind = kindNow();
+        field.setKind(kind, app.display === 'uniform');
+        wheel.setShown(kind === 'vectors' || (kind === 'cloud' && app.display === 'phase'));
+        dropdown.setShown(!app.measurement);
+        gridCtl.setShown(kind === 'vectors');
+        cutToggle.setShown(kind !== 'vectors' && (app.region === 'volume' || app.region === 'shell'));
+        offsetCtl.setShown(app.region === 'xy' || app.region === 'xz');
+        shellCtl.setShown(app.region === 'shell');
+        applyCutaway();
+      }
+
       // ---------------------------------------------------------------
       // Rebuilding
       // ---------------------------------------------------------------
 
-      /**
-       * Rebuild the field for the current state.
-       * reveal: let the detections arrive over time (only when entering the
-       * measurement view); every other change shows them all at once.
-       * preview: mid-drag on a slice, use a lighter set of detections; the full
-       * set is drawn when the pointer is released (see the pointerup handler).
-       */
       /** Resample at most once per animation frame (pointer moves come faster). */
       let pendingResample = null;
       function scheduleResample(opts) {
@@ -773,13 +1208,25 @@
         pendingResample = opts;
         if (first) requestAnimationFrame(() => { const o = pendingResample; pendingResample = null; resample(o); });
       }
+      /**
+       * Rebuild the field for the current state.
+       * reveal: let the detections arrive over time (only when entering the
+       * measurement view); every other change shows them all at once.
+       * preview: mid-drag on a slice, use a lighter set of detections; the full
+       * set is drawn when the pointer is released (see the pointerup handler).
+       */
       function resample({ reveal = false, preview = false } = {}) {
-        if (app.measurement) {
-          const light = preview && app.region !== 'volume'; // R³ sampling is already fast
-          field.setDetections(app, app.region, app.offset * D, light ? PREVIEW_DETECTIONS : DETECTIONS, reveal);
+        const off = app.offset * D, r0 = app.shellR * D;
+        const kind = kindNow();
+        app.fullPending = false;
+        if (kind === 'dots') {
+          const light = preview && (app.region === 'xy' || app.region === 'xz'); // other regions sample fast
+          field.setDetections(app, app.part, app.region, off, r0, light ? PREVIEW_DETECTIONS : DETECTIONS, reveal);
           app.fullPending = light;
+        } else if (kind === 'vectors') {
+          field.setArrows(app, app.part, app.region, app.grid, off, r0);
         } else {
-          field.setArrows(app, app.region, app.grid, app.offset * D);
+          field.setCloud(app, app.part, app.region, off, r0);
         }
         applyCutaway();
       }
@@ -808,8 +1255,9 @@
       orbital.moveTo([LEFT, TOP - 0.55, 0], [-1, 0, 0]);
       singles.forEach((t, i) => t.moveTo([LEFT + 0.05 + i * 0.6, TOP - 1.15, 0], [-1, 0, 0]));
       viewLabel.moveTo(viewAt, [1, 0, 0]);
-      offsetCtl.setShown(app.region !== 'volume'); // no plane offset in R³
+      checks.forEach((c) => c.paint());
       paintRegions();
+      refreshUI();
       rebuild();
 
       // ---------------------------------------------------------------
@@ -825,9 +1273,9 @@
           field.advanceDetections(dt, app.speed); // detections keep arriving
         }
         field.update(app.t);
-        // Fixed-in-frame mobjects share one render order; lift the slider
-        // handles so they draw over their tracks.
-        for (const h of handles) h.getThreeObject().traverse((o) => { o.renderOrder = 2; });
+        // Fixed-in-frame mobjects share one render order; lift the ones that
+        // must draw over others (menu text over its panel, handles over tracks).
+        for (const h of raised) h.getThreeObject().traverse((o) => { o.renderOrder = 2; });
         scene.render();
         requestAnimationFrame(frame);
       }
