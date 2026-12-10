@@ -830,7 +830,7 @@
         speed: 3, playing: true, measurement: false, t: 0,
         display: 'uniform', // ψ view: 'vectors' | 'phase' (cloud, phase color) | 'uniform' (cloud, one color)
         part: 'full',       // 'full' | 'angular' (Y only) | 'radial' (R only)
-        cutaway: true,      // clouds in R³ / on the shell: hide the x > 0, y < 0 quadrant
+        cutaway: false,     // clouds in R³ / on the shell: hide the x > 0, y < 0 quadrant
       };
       const kindNow = () => (app.measurement ? 'dots' : app.display === 'vectors' ? 'vectors' : 'cloud');
 
