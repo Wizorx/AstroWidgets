@@ -429,13 +429,40 @@
                   return;
                 }`;
           // Vectors
-          this.mesh = new THREE.InstancedMesh(
-            arrowGeometry(),
-            new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.45, metalness: 0.05 }),
-            MAX_INSTANCES,
-          );
+          // Each arrow's matrix (position, length) is set once per state; its
+          // turning with time and its phase color are done in the shader from a
+          // per-arrow phase (aArg) and the time (uT), so a frame costs the same
+          // however many arrows there are.
+          const arrowGeo = arrowGeometry();
+          this.arrowArg = new THREE.InstancedBufferAttribute(new Float32Array(MAX_INSTANCES), 1);
+          arrowGeo.setAttribute('aArg', this.arrowArg);
+          this.arrowTime = { value: 0 };
+          const arrowMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.45, metalness: 0.05 });
+          arrowMat.onBeforeCompile = (shader) => {
+            shader.uniforms.uT = this.arrowTime;
+            shader.vertexShader = shader.vertexShader
+              .replace('#include <common>', `#include <common>
+                attribute float aArg;
+                uniform float uT;
+                varying vec2 vPhaseDir;`)
+              // Turn about z by arg ψ − ωt (the complex plane is parallel to xy).
+              .replace('#include <beginnormal_vertex>', `#include <beginnormal_vertex>
+                float phAng = aArg - uT;
+                float phC = cos(phAng), phS = sin(phAng);
+                objectNormal = vec3(phC * objectNormal.x - phS * objectNormal.y, phS * objectNormal.x + phC * objectNormal.y, objectNormal.z);
+                vPhaseDir = vec2(phC, phS);`)
+              .replace('#include <begin_vertex>', `#include <begin_vertex>
+                transformed = vec3(phC * transformed.x - phS * transformed.y, phS * transformed.x + phC * transformed.y, transformed.z);`);
+            shader.fragmentShader = shader.fragmentShader
+              .replace('#include <common>', `#include <common>
+                varying vec2 vPhaseDir;
+                ${PHASE_GLSL}`)
+              // phaseColor gives sRGB; the lit material works in linear light.
+              .replace('#include <color_fragment>', `#include <color_fragment>
+                diffuseColor.rgb *= pow(phaseColor(vPhaseDir), vec3(2.2));`);
+          };
+          this.mesh = new THREE.InstancedMesh(arrowGeo, arrowMat, MAX_INSTANCES);
           this.mesh.frustumCulled = false;
-          this.mesh.setColorAt(0, new THREE.Color(1, 1, 1));
           this.mesh.count = 0;
           this.samples = []; // { pos: Vector3, mag, arg }
           // Detections: round opaque dots with a per-dot color.
@@ -618,7 +645,19 @@
           } else {
             this.cell = forPlane(region, grid, offset, Math.sqrt(Math.max(0, D * D - offset * offset)), false, null, add);
           }
+          // Matrices once: position and length (∝ |ψ|, saturating at the scale).
+          const m = new THREE.Matrix4(), q = new THREE.Quaternion(), sc = new THREE.Vector3();
+          const args = this.arrowArg.array;
+          this.samples.forEach((p, i) => {
+            const mag = Math.min(1, p.mag);
+            sc.setScalar(mag < 0.01 ? 0 : this.cell * 0.95 * mag);
+            m.compose(p.pos, q, sc);
+            this.mesh.setMatrixAt(i, m);
+            args[i] = p.arg;
+          });
           this.mesh.count = this.samples.length;
+          this.mesh.instanceMatrix.needsUpdate = true;
+          this.arrowArg.needsUpdate = true;
         }
 
         /**
@@ -777,29 +816,12 @@
           this.dotGeometry.setDrawRange(0, Math.floor(this.detShown));
         }
 
-        /** Time t: arrows turn (length ∝ |ψ|, angle and hue = arg(ψ e^{-iωt})); cloud hues turn. */
+        /** Time t: arrows turn (angle and hue = arg(ψ e^{-iωt}), on the GPU); cloud hues turn. */
         update(t) {
           this.cloudUniforms.uShift.value = t;
           this.cloudUniforms.uCosT.value = Math.cos(t);
           this.cloudUniforms.uSinT.value = Math.sin(t);
-          if (!this.mesh.visible) return;
-          const m = new THREE.Matrix4(), q = new THREE.Quaternion();
-          const sc = new THREE.Vector3(), col = new THREE.Color();
-          const zAxis = new THREE.Vector3(0, 0, 1);
-          for (let i = 0; i < this.samples.length; i++) {
-            const p = this.samples[i];
-            const angle = p.arg - t;
-            const mag = Math.min(1, p.mag); // saturates above the brightness scale
-            const len = mag < 0.01 ? 0 : this.cell * 0.95 * mag;
-            q.setFromAxisAngle(zAxis, angle); // complex plane parallel to xy
-            sc.setScalar(len);
-            m.compose(p.pos, q, sc);
-            this.mesh.setMatrixAt(i, m);
-            const rgb = phaseRGB(angle);
-            this.mesh.setColorAt(i, col.setRGB(rgb[0], rgb[1], rgb[2], THREE.SRGBColorSpace));
-          }
-          this.mesh.instanceMatrix.needsUpdate = true;
-          if (this.mesh.instanceColor) this.mesh.instanceColor.needsUpdate = true;
+          this.arrowTime.value = t; // arrows turn in their shader
         }
       }
 
@@ -855,12 +877,20 @@
           canvas0.style.height = `${SCENE_H * shownScale}px`;
           apply();
         };
-        window.addEventListener('resize', fit);
+        window.addEventListener('resize', () => { fit(); relayoutIfNeeded(); });
         fit();
-        // Frame-time watch: average over ~1 s; step down at > 25 ms, up at < 15 ms.
+        // Frame-time watch, only while the Volume cloud is shown (the one view
+        // whose cost grows with pixel count): average over ~1 s; step down at
+        // > 25 ms, back up at < 20 ms (a 60 Hz screen never goes below 16.7 ms).
+        // Any other view goes straight back to full resolution.
         let acc = 0, frames = 0, calm = 0;
         return {
-          sample(dtMs) {
+          sample(dtMs, heavy) {
+            if (!heavy) {
+              acc = 0; frames = 0; calm = 0;
+              if (quality !== maxQ) { quality = maxQ; apply(); }
+              return;
+            }
             // A hidden or background tab gets ~1 frame/s: that is throttling, not load.
             if (document.hidden || dtMs > 250) { acc = 0; frames = 0; return; }
             acc += dtMs; frames++;
@@ -869,7 +899,7 @@
             acc = 0; frames = 0;
             if (mean > 25 && quality > minQ) {
               quality = Math.max(minQ, quality * 0.8); calm = 0; apply();
-            } else if (mean < 15 && quality < maxQ && ++calm >= 3) {
+            } else if (mean < 20 && quality < maxQ && ++calm >= 2) {
               quality = Math.min(maxQ, quality * 1.12); calm = 0; apply();
             }
           },
@@ -920,6 +950,40 @@
         cutaway: false,     // clouds in R³ / on the shell: hide the x > 0, y < 0 quadrant
       };
       const kindNow = () => (app.measurement ? 'dots' : app.display === 'vectors' ? 'vectors' : 'cloud');
+
+      // ---------------------------------------------------------------
+      // Re-layout for a new landscape shape (a phone turned sideways, a resized
+      // window): the HUD layout is computed once for the canvas shape, so save
+      // the state, reload, and restore it, filling the new width exactly.
+      // ---------------------------------------------------------------
+      const STATE_KEY = 'hydrogen-orbitals-state';
+      const STATE_FIELDS = ['n', 'l', 'm', 'region', 'offset', 'shellR', 'grid', 'speed', 'playing',
+        'measurement', 't', 'display', 'part', 'cutaway'];
+      try {
+        const saved = JSON.parse(sessionStorage.getItem(STATE_KEY) || 'null');
+        if (saved) {
+          for (const k of STATE_FIELDS) if (k in saved.app) app[k] = saved.app[k];
+          if (saved.camera) scene.setCameraState(saved.camera);
+        }
+      } catch { /* no storage or bad data: start fresh */ }
+      let relayoutTimer = null;
+      function relayoutIfNeeded() {
+        const landscape = window.innerWidth > window.innerHeight;
+        const mismatch = Math.abs(window.innerWidth / window.innerHeight - SCENE_W / SCENE_H) / (SCENE_W / SCENE_H);
+        clearTimeout(relayoutTimer);
+        if (!landscape || mismatch < 0.03) return;
+        relayoutTimer = setTimeout(() => {
+          try {
+            // Loop guard: browser bars can wobble the height right after a load.
+            const last = Number(sessionStorage.getItem(STATE_KEY + ':at') || 0);
+            if (Date.now() - last < 2500) return;
+            const fields = Object.fromEntries(STATE_FIELDS.map((k) => [k, app[k]]));
+            sessionStorage.setItem(STATE_KEY, JSON.stringify({ app: fields, camera: scene.getCameraState() }));
+            sessionStorage.setItem(STATE_KEY + ':at', String(Date.now()));
+          } catch { /* without storage the reload still re-lays out, from the defaults */ }
+          location.reload();
+        }, 300);
+      }
 
       // ---------------------------------------------------------------
       // Pointer routing for the HUD controls. Their hit boxes are tested in
@@ -1081,7 +1145,7 @@
           return r;
         }),
       );
-      pin(pauseIcon);
+      pin(app.playing ? pauseIcon : playIcon);
       const setIconColor = (c) => { playIcon.setColor(c); pauseIcon.setColor(c); };
       hits.push({
         box: () => ({ x0: ICON[0] - 0.28, x1: ICON[0] + 0.28, y0: ICON[1] - 0.28, y1: ICON[1] + 0.28 }),
@@ -1096,7 +1160,7 @@
 
       // The toggle names what a click does: measure, or go back to the wave function.
       const VIEW_LATEX = { false: String.raw`\text{Medir}`, true: String.raw`\text{Ver função de onda}` };
-      const viewLabel = tex(VIEW_LATEX.false, 34, LIT, 'right');
+      const viewLabel = tex(VIEW_LATEX[app.measurement], 34, LIT, 'right');
       const viewAt = [RIGHT, TOP, 0];
       hits.push({
         box: () => boxOf(viewLabel),
@@ -1416,7 +1480,7 @@
 
       let last = performance.now();
       function frame(now) {
-        resolution.sample(now - last);
+        resolution.sample(now - last, kindNow() === 'cloud' && app.region === 'volume');
         const dt = Math.min(0.1, (now - last) / 1000);
         last = now;
         if (app.playing) {
