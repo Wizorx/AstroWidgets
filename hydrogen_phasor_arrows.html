@@ -10,10 +10,18 @@
       /* The scene fills the window; if the window is resized later, the canvas
          keeps its proportions and is centered (see the resize handler). */
       #container { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; background: #191919; }
+      /* The scene is always laid out in landscape; held upright, a phone shows
+         it across its width, with this hint below. */
+      #rotate-hint {
+        display: none; position: fixed; left: 0; right: 0; bottom: 8%; text-align: center;
+        color: #8c8ca0; font: 15px/1.4 system-ui, sans-serif; pointer-events: none;
+      }
+      @media (orientation: portrait) and (pointer: coarse) { #rotate-hint { display: block; } }
     </style>
   </head>
   <body>
     <div id="container"></div>
+    <div id="rotate-hint">Gire o celular para o modo paisagem ⟳</div>
 
     <script type="module">
       // Use the three.js bundled inside manim-web: a second copy of three
@@ -468,6 +476,8 @@
             // as a 2D texture, so the ray-march reads it instead of evaluating
             // the polynomials at every step.
             uA: { value: null }, uMh: { value: 0 }, uCosT: { value: 1 }, uSinT: { value: 0 },
+            // Ray-march steps through the ball: fewer on phones.
+            uSteps: { value: window.matchMedia('(pointer: coarse)').matches ? 110 : 180 },
           };
           // Slice: brightness ∝ |ψ|² on the plane (black is zero, so add onto the scene).
           this.cloudPlane = new THREE.Mesh(new THREE.CircleGeometry(SAMPLE_REACH * D, 200), new THREE.ShaderMaterial({
@@ -506,7 +516,7 @@
             fragmentShader: PHASE_GLSL + /* glsl */ `
               uniform sampler2D uA;   // a(ρ, z) / sqrt(brightness scale); x: ρ/uR, y: z/(2uR) + 1/2
               uniform int uMh;        // m for the phase winding (0 for R alone)
-              uniform float uCosT, uSinT, uR, uUniform, uCut, uGain;
+              uniform float uCosT, uSinT, uR, uUniform, uCut, uGain, uSteps;
               varying vec3 vWorld;
               float hash(vec2 p) { return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453); }
               // e^{i(arg ψ - ωt)} as a unit vector: (x + iy)^|m| / ρ^|m|, sign of a, times e^{-iωt}.
@@ -534,12 +544,13 @@
                 if (h < 0.0) discard;
                 h = sqrt(h);
                 float t0 = max(-b - h, 0.0), t1 = -b + h;
-                const int STEPS = 180;
-                float dt = (t1 - t0) / float(STEPS);
+                const int MAX_STEPS = 180;
+                float dt = (t1 - t0) / uSteps;
                 float t = t0 + dt * hash(gl_FragCoord.xy); // jitter hides banding
                 vec3 col = vec3(0.0);
                 float A = 0.0;
-                for (int i = 0; i < STEPS; i++) {
+                for (int i = 0; i < MAX_STEPS; i++) {
+                  if (float(i) >= uSteps) break;
                   vec3 p = ro + rd * t;
                   t += dt;
                   if (uCut > 0.5 && p.x > 0.0 && p.y < 0.0) continue;
@@ -799,14 +810,20 @@
       const FOV = 30;
       const container = document.getElementById('container');
       const BACKGROUND = '#191919';
+      // Always landscape: the long side of the screen goes across. Held upright,
+      // a phone shows this landscape canvas across its width; turned sideways it
+      // fills the screen exactly (same shape, so no re-layout is needed).
+      const SCENE_W = Math.max(window.innerWidth, window.innerHeight);
+      const SCENE_H = Math.min(window.innerWidth, window.innerHeight);
+      const IS_TOUCH = window.matchMedia('(pointer: coarse)').matches;
       const scene = new ThreeDScene(container, {
-        width: window.innerWidth,
-        height: window.innerHeight,
+        width: SCENE_W,
+        height: SCENE_H,
         // The fixed-in-frame HUD (formula, labels, controls) is drawn with its own
         // camera, sized from frameWidth × frameHeight (14 × 8 by default). Match
-        // the window's aspect so the HUD is not stretched on other screen shapes.
+        // the canvas's aspect so the HUD is not stretched.
         frameHeight: 8,
-        frameWidth: (8 * window.innerWidth) / window.innerHeight,
+        frameWidth: (8 * SCENE_W) / SCENE_H,
         backgroundColor: BACKGROUND,
         phi: 65 * (Math.PI / 180),
         theta: -40 * (Math.PI / 180),
@@ -814,18 +831,50 @@
         fov: FOV,
         orbitControlsUp: 'z',
       });
-      {
-        const canvas0 = scene.getCanvas(), w0 = window.innerWidth, h0 = window.innerHeight;
+      const field = new PsiField();
+      /**
+       * Resolution. The canvas is drawn at (pixels it is shown at) × quality,
+       * where quality drops automatically when frames are slow (phones) and
+       * creeps back up when there is headroom. The shown size keeps the
+       * canvas's proportions and centers it (letterboxed when the window shape
+       * differs, e.g. a phone held upright).
+       */
+      const resolution = (() => {
+        const canvas0 = scene.getCanvas();
+        const gl = scene.renderer.getThreeRenderer();
+        const maxQ = IS_TOUCH ? 0.75 : 1, minQ = 0.4; // phones start below full device resolution
+        let shownScale = 1, quality = maxQ;
+        const apply = () => {
+          const devicePR = Math.min(window.devicePixelRatio || 1, 2); // read fresh: it can change (zoom, screens)
+          gl.setPixelRatio(devicePR * shownScale * quality);
+          field.setProjection(canvas0.height / (2 * Math.tan(((FOV / 2) * Math.PI) / 180)));
+        };
         const fit = () => {
-          const k = Math.min(window.innerWidth / w0, window.innerHeight / h0);
-          canvas0.style.width = `${w0 * k}px`;
-          canvas0.style.height = `${h0 * k}px`;
+          shownScale = Math.min(window.innerWidth / SCENE_W, window.innerHeight / SCENE_H);
+          canvas0.style.width = `${SCENE_W * shownScale}px`;
+          canvas0.style.height = `${SCENE_H * shownScale}px`;
+          apply();
         };
         window.addEventListener('resize', fit);
         fit();
-      }
-      const field = new PsiField();
-      field.setProjection(scene.getCanvas().height / (2 * Math.tan(((FOV / 2) * Math.PI) / 180)));
+        // Frame-time watch: average over ~1 s; step down at > 25 ms, up at < 15 ms.
+        let acc = 0, frames = 0, calm = 0;
+        return {
+          sample(dtMs) {
+            // A hidden or background tab gets ~1 frame/s: that is throttling, not load.
+            if (document.hidden || dtMs > 250) { acc = 0; frames = 0; return; }
+            acc += dtMs; frames++;
+            if (acc < 1000) return;
+            const mean = acc / frames;
+            acc = 0; frames = 0;
+            if (mean > 25 && quality > minQ) {
+              quality = Math.max(minQ, quality * 0.8); calm = 0; apply();
+            } else if (mean < 15 && quality < maxQ && ++calm >= 3) {
+              quality = Math.min(maxQ, quality * 1.12); calm = 0; apply();
+            }
+          },
+        };
+      })();
       // Faint axes: orientation reference without competing with the field.
       const AXIS_COLOR = '#3a3a4c';
       const axes = new ThreeDAxes({
@@ -1367,6 +1416,7 @@
 
       let last = performance.now();
       function frame(now) {
+        resolution.sample(now - last);
         const dt = Math.min(0.1, (now - last) / 1000);
         last = now;
         if (app.playing) {
